@@ -13,6 +13,7 @@ MAX_ENTRIES = 20_000
 MAX_DEPTH = 128
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
+IS_WINDOWS = os.name == "nt"
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -39,6 +40,24 @@ def _signature(st: os.stat_result) -> tuple:
     return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def _same_across_views(path_stat: os.stat_result, descriptor_stat: os.stat_result) -> bool:
+    if not IS_WINDOWS:
+        return _signature(path_stat) == _signature(descriptor_stat)
+    # CPython Windows lstat and fstat may disagree on ctime semantics:
+    # https://github.com/python/cpython/issues/157671
+    # Compare identity and common attributes across APIs. Compare ctime
+    # separately using the same API before/after the read.
+    if (path_stat.st_dev, path_stat.st_ino, stat.S_IFMT(path_stat.st_mode),
+        path_stat.st_size, path_stat.st_mtime_ns) != (
+        descriptor_stat.st_dev, descriptor_stat.st_ino, stat.S_IFMT(descriptor_stat.st_mode),
+        descriptor_stat.st_size, descriptor_stat.st_mtime_ns):
+        return False
+    # If both views expose creation time, it must match as well.
+    a = getattr(path_stat, "st_birthtime_ns", None)
+    b = getattr(descriptor_stat, "st_birthtime_ns", None)
+    return a is None or b is None or a == b
+
+
 def _kind(st: os.stat_result) -> str:
     if stat.S_ISLNK(st.st_mode) or _is_reparse(st):
         raise ReviewError("symbolic link or reparse point found; no manifest produced")
@@ -59,7 +78,8 @@ def _hash_file(path: Path, initial: os.stat_result) -> dict:
     try:
         with os.fdopen(fd, "rb", closefd=False) as handle:
             opened = os.fstat(fd)
-            if _kind(opened) != "file" or _signature(initial) != _signature(opened):
+            if (_kind(opened) != "file" or not _same_across_views(initial, opened)
+                    or _signature(initial) != _signature(path.lstat())):
                 raise ReviewError("file changed while opening; retry on a stable copy")
             while chunk := handle.read(CHUNK_SIZE):
                 total += len(chunk)
@@ -67,7 +87,7 @@ def _hash_file(path: Path, initial: os.stat_result) -> dict:
                     raise ReviewError("file changed during hashing; retry on a stable copy")
                 digest.update(chunk)
             final = os.fstat(fd)
-        if (_signature(initial) != _signature(final) or
+        if (_signature(opened) != _signature(final) or
                 _signature(initial) != _signature(path.lstat()) or total != initial.st_size):
             raise ReviewError("file changed during hashing; retry on a stable copy")
     finally:
