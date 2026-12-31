@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "backupguard-verify"
+version = "0.1.0"
+description = "Read-only SHA-256 manifest comparison for restored backup folders"
+requires-python = ">=3.11"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["backup", "restore", "integrity", "sha256"]
+[project.scripts]
+backupguard-verify = "backupguard_verify.__main__:main"
+[tool.setuptools.packages.find]
+include = ["backupguard_verify*"]
