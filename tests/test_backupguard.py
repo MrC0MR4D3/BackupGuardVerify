@@ -7,9 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from backupguard_verify.core import ReviewError, capture, compare, load_manifest
+from backupguard_verify.core import (ReviewError, _same_across_views, capture, compare, load_manifest)
 
 
 class BackupTests(unittest.TestCase):
@@ -212,6 +213,51 @@ class BackupTests(unittest.TestCase):
         os.mkfifo(self.source / "pipe")
         with self.assertRaisesRegex(ReviewError, "special"):
             capture(self.source)
+
+    def test_windows_ctime_difference_preserves_identity(self):
+        file = self.put("stable", b"stable")
+        st = file.lstat()
+        attrs = {key: getattr(st, key) for key in
+                 ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")}
+        path_view = SimpleNamespace(**attrs, st_birthtime_ns=100)
+        descriptor_view = SimpleNamespace(**(attrs | {"st_ctime_ns": attrs["st_ctime_ns"] + 100}),
+                                          st_birthtime_ns=100)
+        with patch("backupguard_verify.core.IS_WINDOWS", True):
+            self.assertTrue(_same_across_views(path_view, descriptor_view))
+            for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns"):
+                changed = SimpleNamespace(**vars(descriptor_view))
+                setattr(changed, key, getattr(changed, key) + 1)
+                with self.subTest(field=key):
+                    self.assertFalse(_same_across_views(path_view, changed))
+
+    def test_non_windows_ctime_mismatch_rejected(self):
+        file = self.put("stable", b"stable")
+        st = file.lstat()
+        attrs = {key: getattr(st, key) for key in
+                 ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")}
+        with patch("backupguard_verify.core.IS_WINDOWS", False):
+            self.assertFalse(_same_across_views(SimpleNamespace(**attrs),
+                SimpleNamespace(**(attrs | {"st_ctime_ns": attrs["st_ctime_ns"] + 1}))))
+
+    def test_descriptor_change_during_hash_still_rejected(self):
+        self.put("stable", b"stable")
+        real_fstat = os.fstat
+        calls = 0
+
+        def changing(fd):
+            nonlocal calls
+            st = real_fstat(fd)
+            calls += 1
+            if calls == 2:
+                attrs = {key: getattr(st, key) for key in
+                         ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns")}
+                attrs["st_ctime_ns"] += 1
+                return SimpleNamespace(**attrs)
+            return st
+
+        with patch("backupguard_verify.core.os.fstat", side_effect=changing):
+            with self.assertRaisesRegex(ReviewError, "file changed during hashing"):
+                capture(self.source)
 
     def test_read_only_captured_file(self):
         file = self.put("data.txt", b"keep")
